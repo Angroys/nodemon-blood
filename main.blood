@@ -1,0 +1,536 @@
+/// Runs a command and restarts it when files change.
+namespace nodemon
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = """
+Usage: nodemon-blood [options] [script] [arguments]
+
+  -w, --watch PATH       folder, file or pattern to watch (repeatable; default: this folder)
+  -i, --ignore PATTERN   files or folders to ignore (repeatable)
+  -e, --ext LIST         extensions to watch, as in js,css; * means all
+  -x, --exec COMMAND     what to run, as in "python3 -u" or "make test"
+  -d, --delay TIME       wait this long after the last change: 2.5 or 2500ms
+  -s, --signal NAME      signal that asks the program to stop (default: SIGUSR2)
+  -C, --on-change-only   wait for the first change before starting
+  -I, --no-stdin         leave standard input to the program
+      --exitcrash        leave when the program crashes
+      --cwd FOLDER       work in this folder
+      --config FILE      use this file instead of nodemon.json
+  -q, --quiet            only show errors
+  -V, --verbose          say which files changed
+      --no-colors        plain messages
+  -h, --help             this text
+  -v, --version          the version
+      --                 everything after this belongs to the program
+
+Type rs and Return to restart at any time. Settings can also be in nodemon.json or under
+"nodemonConfig" in package.json.
+"""
+
+extern service Os {
+    fn chdir(path: std.ffi.CStr) -> i32 = "chdir"
+    fn isatty(fd: i32) -> i32 = "isatty"
+}
+
+const EVFILT_PROC: i16 = -5
+const NOTE_EXIT: u32 = 0x8000_0000
+const MS: u64 = 1_000_000
+/// Joins the events of one save or one burst; nodemon has no delay unless told.
+const DEFAULT_DELAY: u64 = 30
+/// How often the end of left-over processes is looked for, only while something is stopping.
+const POLL: u64 = 20 * MS
+/// Left-over processes get this long before they are told to terminate, and then to be killed.
+const LEFT_TERM: u64 = 1000 * MS
+const LEFT_KILL: u64 = 10_000 * MS
+const QUIT_LEFT_KILL: u64 = 2000 * MS
+/// A program that ignores Ctrl-C is killed after this long, as in nodemon, which only leaves.
+const QUIT_KILL: u64 = 10_000 * MS
+const SIGINT: i32 = 2
+const SIGKILL: i32 = 9
+const SIGTERM: i32 = 15
+
+@derive(Copy)
+enum Next { Start, Quit { code: u8 } }
+
+@derive(Copy)
+struct Stopping {
+    next: Next
+    began: u64
+    /// When the program itself was seen to have ended, or 0.
+    ended: u64
+    told: bool
+    termed: bool
+    killed: bool
+}
+
+@derive(Copy, Eq)
+enum Tone { Info, Status, Fail, Error, Detail }
+
+/// What is known about a file that caused a restart, so that one change is not counted twice.
+@derive(Copy, Eq)
+struct Mark { inode: u64, len: u64, modified: i64 }
+
+struct App {
+    plan: options.Plan
+    rules: rules.Rules
+    env: Vec<str>
+    kq: i32
+    signal: i32
+    delay: u64
+    colours: bool
+    quiet: bool
+    verbose: bool
+    exit_crash: bool
+    pipe_stdin: bool
+    grouped: bool
+    restartable: str
+    /// Its pid is 0 while there is no program.
+    child: child.Child
+    stopping: Option<Stopping>
+    /// When the pending restart is due.
+    due: Option<u64>
+    /// When watching began, on the wall clock.
+    since: i64
+    marks: Map<str, Mark>
+    input: Input
+    /// Set when it is time to leave.
+    leave: Option<u8>
+}
+
+/// Our own standard input, passed on to the program piece by piece.
+struct Input {
+    open: bool
+    /// Files and /dev/null cannot be waited on, and never block.
+    ready: bool
+    tty: bool
+    /// Typed text the program has not accepted yet.
+    held: std.bytes.Bytes
+}
+
+fn App.say(a: App, tone: Tone, text: str) needs { std.sys.Stdio } {
+    if a.quiet && tone != .Error { return }
+    if tone == .Detail && !a.verbose { return }
+    let out = "[nodemon-blood] $text"
+    if a.colours {
+        let code = match tone { .Info | .Detail => "33", .Status => "32", .Fail | .Error => "31" }
+        out = "\x1b[${code}m$out\x1b[39m"
+    }
+    if tone == .Error { std.sys.Stdio.eprintln(out) }
+    else { let _ = try { std.sys.Stdio.write_out("$out\n")? } catch { _ => {} } }
+}
+
+/// Registers one thing to wait for; false when the kernel refuses it.
+fn arm(kq: i32, ident: u64, filter: i16, flags: u16, fflags: u32) -> bool needs { std.os.KqueueSys } {
+    let change = std.os.Kevent64 { ident, filter, flags, fflags, udata: 0 }
+    let none = change
+    try { let _ = std.os.KqueueSys.kevent64_one(kq, change, 1, mut none, 0, 0, .None)?; true } catch { _ => false }
+}
+
+fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+fn App.start(mut a: App) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc, std.os.KqueueSys, child.Procs } {
+    a.due = .None
+    a.say(.Status, "starting `${a.plan.command}`")
+    // The program gets the default action of every signal that is held back here.
+    let c = try { child.start(a.plan.command, a.env, a.pipe_stdin, a.grouped, [1, 2, 3, 13, 15, 30, 31])? } catch {
+        child.NoStart { why } => { a.say(.Error, why); a.leave = .Some(1); return }
+    }
+    if !a.input.open { c.close_stdin() }
+    a.input.held.clear()
+    a.say(.Detail, "child pid: ${c.pid}")
+    // A program that already ended is refused here and found by the next `look`.
+    let _ = arm(a.kq, c.pid.to_u64(), EVFILT_PROC, std.os.EV_ADD | std.os.EV_ONESHOT, NOTE_EXIT)
+    a.child = move c
+    a.look()
+}
+
+/// Notices that the program ended on its own and says so.
+fn App.look(mut a: App) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc, child.Procs } {
+    if a.child.pid == 0 || a.child.exit is .Some(_) { return }
+    a.child.poll()
+    let .Some(how) = a.child.exit else { return }
+    a.child.close_stdin()
+    if a.stopping is .Some(_) { return }
+    match how {
+        .Code(0) => a.say(.Status, "clean exit - waiting for changes before restart")
+        .Code(127) => {
+            a.say(.Error, "failed to start process, \"${a.plan.program}\" exec not found")
+            a.stop(.Quit { code: 1 }, SIGTERM)
+        }
+        _ => {
+            let why = match how { .Code(n) => "exit code $n", .Signal(n) => "signal $n", _ => "unknown reason" }
+            if a.exit_crash {
+                a.say(.Fail, "app crashed ($why)")
+                a.stop(.Quit { code: 1 }, SIGTERM)
+            } else { a.say(.Fail, "app crashed ($why) - waiting for file changes before starting...") }
+        }
+    }
+}
+
+/// Stops the program and everything it started, then goes on with `next`.
+fn App.stop(mut a: App, next: Next, sig: i32) needs { std.sys.Clock, std.sys.ProcSys, std.os.Libc, child.Procs } {
+    a.due = .None
+    if a.stopping is .Some(under_way) {
+        let s = under_way
+        // Leaving wins over a restart that is under way.
+        if next is .Start { return }
+        let again = s.next is .Quit
+        s.next = next
+        s.began = now()
+        if a.child.pid != 0 { a.child.signal(if again { SIGKILL } else { sig }) }
+        a.stopping = .Some(s)
+        return
+    }
+    if a.child.pid != 0 {
+        a.child.signal(sig)
+        a.child.close_stdin()
+    }
+    a.stopping = .Some(Stopping { next, began: now(), ended: 0, told: false, termed: false, killed: false })
+}
+
+/// Moves a stop along. Runs after every wake-up, and every few milliseconds once the program
+/// itself is gone but something it started is not.
+fn App.settle(mut a: App) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc, std.os.KqueueSys, child.Procs } {
+    let .Some(s) = a.stopping else { return }
+    let t = now()
+    let quitting = s.next is .Quit
+    let done = a.child.pid == 0
+    let told: u64 = 0
+    if a.child.pid != 0 {
+        a.child.poll()
+        if a.child.exit is .None {
+            if quitting && !s.killed && t >= s.began + QUIT_KILL {
+                a.child.signal(SIGKILL)
+                s.killed = true
+            } else if !quitting && !s.told && t >= s.began + LEFT_TERM {
+                told = 1 + a.child.left()
+                s.told = true
+            }
+        } else {
+            if s.ended == 0 { s.ended = t }
+            let left = a.child.left()
+            let since = t - s.ended
+            if left == 0 { done = true }
+            else {
+                if !s.termed && (quitting || since >= LEFT_TERM) {
+                    a.child.signal(SIGTERM)
+                    s.termed = true
+                    if !quitting { told = left }
+                }
+                if !s.killed && since >= if quitting { QUIT_LEFT_KILL } else { LEFT_KILL } {
+                    a.child.signal(SIGKILL)
+                    s.killed = true
+                }
+            }
+        }
+        if done { a.child.reap() }
+    }
+    if told > 0 { a.say(.Status, "still waiting for $told process${if told == 1 { "" } else { "es" }} to finish...") }
+    if !done {
+        a.stopping = .Some(s)
+        return
+    }
+    a.child = child.Child.none()
+    a.stopping = .None
+    match s.next {
+        .Start => a.start()
+        .Quit { code } => a.leave = .Some(code)
+    }
+}
+
+/// How long the next wait may last: `None` until something happens.
+fn App.patience(a: App) -> Option<u64> needs { std.sys.Clock } {
+    let t = now()
+    let at: Option<u64> = a.due
+    if a.stopping is .Some(s) {
+        at = if s.ended > 0 { .Some(t + POLL) }
+            else if s.next is .Quit { if s.killed { .Some(t + POLL) } else { .Some(s.began + QUIT_KILL) } }
+            else if !s.told { .Some(s.began + LEFT_TERM) }
+            else { .None }
+    }
+    if a.input.open && a.input.ready && a.input.held.len() == 0 && a.running() { return .Some(0) }
+    match at { .Some(when) => .Some(if when > t { when - t } else { 0 }), .None => .None }
+}
+
+fn App.running(a: App) -> bool {
+    if a.stopping is .Some(_) { return false }
+    a.child.pid != 0 && a.child.exit is .None
+}
+
+/// Judges one event; answers the path when it asks for a restart.
+fn App.judge(mut a: App, e: fsevents.Event) -> Option<str> needs { std.sys.Fs } {
+    if e.flags & fsevents.LOST != 0 { return .Some("(too many changes to list)") }
+    if e.flags & fsevents.IS_DIR != 0 {
+        // Files report themselves, except when a whole folder is moved in or out.
+        if e.flags & fsevents.RENAMED == 0 || !a.rules.wants_folder(e.path) { return .None }
+        let budget: u64 = 10_000
+        let there = std.sys.Fs.exists(e.path) ?? false
+        return if !there || a.rules.holds_wanted(e.path, mut budget) { .Some(e.path.clone()) } else { .None }
+    }
+    let .Some(path) = a.rules.wants(e.path) else { return .None }
+    let changed: i64 = 0
+    let mark: Option<Mark> = try {
+        let st = std.sys.Fs.lstat(e.path)?
+        changed = st.changed.ns
+        .Some(Mark { inode: st.inode, len: st.len, modified: st.modified.ns })
+    } catch { _ => .None }
+    let known = a.marks.lookup(e.path)
+    let hard = e.flags & (fsevents.CREATED | fsevents.REMOVED | fsevents.RENAMED | fsevents.MODIFIED) != 0
+    match mark {
+        .None => {
+            // Gone. The flags of older changes come along, so a file never seen may be reported.
+            let _ = a.marks.remove(e.path)
+            if hard { .Some(path) } else { .None }
+        }
+        .Some(m) => {
+            // Changed permissions alone do not count, a new time does, as with `touch`. Changes
+            // from just before the start can arrive late and do not count either.
+            let same = match known { .Some(k) => k == m, .None => (if hard { changed } else { m.modified }) < a.since }
+            if a.marks.len() > 4096 { a.marks = Map.new() }
+            a.marks.insert(e.path.clone(), m)
+            if same { .None } else { .Some(path) }
+        }
+    }
+}
+
+fn App.changed(mut a: App, events: Vec<fsevents.Event>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let hits: Vec<str> = []
+    for e in events {
+        if a.judge(e) is .Some(p) { if !hits.contains(p) { hits.push(p.clone()) } }
+    }
+    // A restart that is under way starts the program after these changes anyway.
+    if hits.len() == 0 || a.stopping is .Some(_) { return }
+    for h in hits { a.say(.Detail, "changed: $h") }
+    a.due = .Some(now() + a.delay)
+}
+
+fn App.restart(mut a: App, why: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc, child.Procs } {
+    if a.stopping is .Some(_) { return }
+    a.say(.Status, why)
+    a.stop(.Start, a.signal)
+}
+
+/// Reads what was typed: the restart word is for us, everything else for the program.
+fn App.typed(mut a: App) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc, std.os.KqueueSys, child.Procs } {
+    if !a.input.open || a.input.held.len() > 0 { return }
+    let buf: [u8; 8192] = [0; 8192]
+    let got = try { std.os.Libc.read(0, mut buf)? } catch {
+        std.os.Errno { code } => if code == std.os.EINTR || code == std.os.EAGAIN { return } else { 0 }
+    }
+    if got <= 0 {
+        // Ctrl-D ends the program's input, but a terminal can still ask for a restart.
+        if a.input.tty && !hung_up() {
+            a.child.close_stdin()
+            return
+        }
+        a.input.open = false
+        let _ = arm(a.kq, 0, std.os.EVFILT_READ, std.os.EV_DELETE, 0)
+        a.child.close_stdin()
+        return
+    }
+    let text = buf[0..got.to_u64()]
+    if a.restartable.len() > 0 && std.text.from_utf8_lossy(text).trim() == a.restartable {
+        a.restart("restarting child process")
+        return
+    }
+    if !a.running() { return }
+    a.input.held.push_bytes(text)
+    a.pass_on()
+}
+
+/// Hands held text to the program. While it does not read, we stop reading too.
+fn App.pass_on(mut a: App) needs { std.os.Libc, std.os.KqueueSys } {
+    let fd = a.child.stdin
+    let at: u64 = 0
+    let full = false
+    while fd >= 0 && at < a.input.held.len() {
+        let n = try { std.os.Libc.write(fd, a.input.held.view_of()[at..a.input.held.len()])? } catch {
+            std.os.Errno { code } => {
+                full = code == std.os.EAGAIN
+                -1
+            }
+        }
+        if n <= 0 { break }
+        at += n.to_u64()
+    }
+    if !full {
+        a.input.held.clear()
+        if a.input.open && !a.input.ready { let _ = arm(a.kq, 0, std.os.EVFILT_READ, std.os.EV_ENABLE, 0) }
+        return
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(a.input.held.view_of()[at..a.input.held.len()])
+    a.input.held = rest
+    if !a.input.ready { let _ = arm(a.kq, 0, std.os.EVFILT_READ, std.os.EV_DISABLE, 0) }
+    let _ = arm(a.kq, fd.to_u64(), std.os.EVFILT_WRITE, std.os.EV_ADD | std.os.EV_ONESHOT, 0)
+}
+
+/// Whether the terminal behind standard input was closed.
+fn hung_up() -> bool needs { std.os.KqueueSys, std.os.Libc } {
+    let kq = std.os.KqueueSys.kqueue() catch { _ => return false }
+    let ask = std.os.Kevent64 { ident: 0, filter: std.os.EVFILT_READ, flags: std.os.EV_ADD, udata: 0 }
+    let told = ask
+    let n = std.os.KqueueSys.kevent64_one(kq, ask, 1, mut told, 1, 0, .Some(std.os.Timespec { sec: 0, nsec: 0 })) ?? -1
+    child.close(kq)
+    n > 0 && told.flags & (std.os.EV_EOF | std.os.EV_ERROR) != 0
+}
+
+fn load(path: str, package: bool) -> options.Settings needs { std.sys.Fs } fails { options.Bad } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail options.Bad { why: "cannot read $path" } }
+    try { if package { options.parse_package(text)? } else { options.parse_config(text)? } } catch {
+        options.Bad { why } => fail options.Bad { why: "$path: $why" }
+    }
+}
+
+/// The command line, then the local file, then the one in HOME.
+fn settings(cli: options.Settings, cwd: str) -> options.Settings needs { std.sys.Fs, std.sys.Env } fails { options.Bad } {
+    let s = options.merge(cli, options.Settings {})
+    let local = if cli.config.len() > 0 { cli.config.clone() } else { "$cwd/nodemon.json" }
+    if cli.config.len() > 0 || (std.sys.Fs.exists(local) ?? false) { s = options.merge(s, load(local, false)?) }
+    else if std.sys.Fs.exists("$cwd/package.json") ?? false {
+        // A package.json that is no JSON is the program's problem, not ours.
+        s = options.merge(s, load("$cwd/package.json", true) ?? options.Settings {})
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() > 0 && home != cwd && (std.sys.Fs.exists("$home/nodemon.json") ?? false) {
+        s = options.merge(s, load("$home/nodemon.json", false)?)
+    }
+    s
+}
+
+/// Our environment, the configured defaults, and the project's own programs first in PATH.
+fn environment(extra: Vec<options.Pair>, cwd: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let names: Set<str> = Set.new()
+    let path = "/usr/bin:/bin"
+    let all: Vec<(str, str)> = std.sys.Env.vars()
+    for p in extra { all.push((p.key.clone(), p.value.clone())) }
+    for kv in all {
+        if !names.insert(kv.0.clone()) { continue }
+        if kv.0 == "PATH" { path = kv.1.clone() } else { out.push("${kv.0}=${kv.1}") }
+    }
+    out.push("PATH=$cwd/node_modules/.bin:$path")
+    out
+}
+
+fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("nodemon-blood: $why")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc, std.os.KqueueSys, std.sys.FsSys, fsevents.Mac, child.Procs, Os } {
+        let cli = options.parse_args(std.os.args()) catch { options.Bad { why } => return refuse(why) }
+        if cli.help { let _ = try { std.sys.Stdio.write_out(USAGE)? } catch { _ => {} }; return 0 }
+        if cli.version { let _ = try { std.sys.Stdio.write_out("$VERSION\n")? } catch { _ => {} }; return 0 }
+        if cli.config.len() > 0 { cli.config = std.sys.Fs.resolve(cli.config) ?? cli.config.clone() }
+        if cli.cwd.len() > 0 {
+            let ok = provide { std.mem.Arena } { try { Os.chdir(std.ffi.CStr.from_str(cli.cwd)?) == 0 } catch { _ => false } }
+            if !ok { return refuse("cannot enter ${cli.cwd}") }
+        }
+        let cwd = std.sys.cwd() catch { _ => return refuse("cannot tell the current folder") }
+        let s = settings(cli, cwd) catch { options.Bad { why } => return refuse(why) }
+        let plan = options.plan(s, cwd)
+        if plan.command.len() == 0 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let signal = options.signal_number(s.signal ?? "SIGUSR2") catch { options.Bad { why } => return refuse(why) }
+
+        let watch: Vec<str> = if s.watch.len() > 0 { s.watch.clone() } else { ["*.*"] }
+        let ignore: Vec<str> = []
+        if s.ignore_root is .Some(own) { for i in own { ignore.push(i.clone()) } }
+        else { for f in options.IGNORED_FOLDERS { ignore.push("**/$f/**") } }
+        for i in s.ignore { ignore.push(i.clone()) }
+        let rules = rules.Rules.new(cwd, watch, ignore, plan.exts)
+
+        let kq = std.os.KqueueSys.kqueue() catch { _ => return refuse("cannot create an event queue") }
+        let tty = Os.isatty(0) == 1
+        let pipe_stdin = s.stdin ?? true
+        let a = App {
+            env: environment(s.env, cwd), plan, rules, kq, signal
+            delay: (s.delay_ms ?? DEFAULT_DELAY) * MS
+            colours: (s.colours ?? true) && Os.isatty(1) == 1 && (std.sys.Env.var("NO_COLOR") ?? "").len() == 0
+            quiet: s.quiet ?? false
+            verbose: s.verbose ?? false
+            exit_crash: s.exit_crash ?? false
+            pipe_stdin
+            // A program that reads the terminal itself has to stay in the group that owns it.
+            grouped: pipe_stdin || !tty
+            restartable: if pipe_stdin { s.restartable ?? "rs" } else { "" }
+            child: child.Child.none(), stopping: .None, due: .None
+            since: std.sys.Clock.wall().ns
+            marks: Map.new()
+            input: Input { open: pipe_stdin, ready: false, tty, held: std.bytes.Bytes.new() }
+            leave: .None
+        }
+
+        // SIGHUP asks for a restart, unless that is the signal that stops the program.
+        let restart_signal: i32 = if signal == 31 { 1 } else { 31 }
+        for sig in [1i32, 2, 3, 13, 15, 31] {
+            let before = std.sys.ProcSys.signal(sig, std.os.SIG_IGN)
+            // `nohup` has already set SIGHUP to be ignored, and that stays so.
+            if sig == 13 || (sig == 1 && before == std.os.SIG_IGN) { continue }
+            let _ = arm(kq, sig.to_u64(), std.os.EVFILT_SIGNAL, std.os.EV_ADD | std.os.EV_CLEAR, 0)
+        }
+        if pipe_stdin { a.input.ready = !arm(kq, 0, std.os.EVFILT_READ, std.os.EV_ADD, 0) || !waits(0) }
+
+        for u in s.unsupported { a.say(.Error, "$u is not supported and has no effect") }
+        a.say(.Info, VERSION)
+        if a.restartable.len() > 0 { a.say(.Info, "to restart at any time, enter `${a.restartable}`") }
+        let stream = fsevents.Stream.none()
+        if !s.watch_off {
+            a.say(.Info, "watching path(s): ${std.text.join(watch, " ")}")
+            a.say(.Info, "watching extensions: ${if a.plan.exts.len() > 0 { std.text.join(a.plan.exts, ",") } else { "(all)" }}")
+            let folders = a.rules.folders()
+            if folders.len() == 0 { a.say(.Error, "none of the watched paths exist") }
+            else {
+                stream = fsevents.Stream.open(folders) catch { fsevents.Failed { why } => return refuse(why) }
+                let _ = arm(kq, stream.fd.to_u64(), std.os.EVFILT_READ, std.os.EV_ADD, 0)
+            }
+        }
+        if !(s.on_change_only ?? false) { a.start() }
+
+        while a.leave is .None {
+            let batch = std.os.KeventBatch8 { items: [std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 }; 8] }
+            let none = batch
+            let wait: Option<std.os.Timespec> = match a.patience() {
+                .Some(ns) => .Some(std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() })
+                .None => .None
+            }
+            let n = std.os.KqueueSys.kevent64_8(kq, none, 0, mut batch, 8, 0, wait) ?? 0
+            for i in 0..n.to_u64() {
+                let e = batch.items[i]
+                if e.filter == std.os.EVFILT_SIGNAL {
+                    let sig = e.ident.to_i32()
+                    // A closed terminal also sends SIGHUP, and then nobody is left to restart for.
+                    let gone = sig == 1 && a.input.tty && hung_up()
+                    if sig == restart_signal && !gone { a.restart("restarting child process") }
+                    else if sig == SIGINT { a.stop(.Quit { code: 130 }, SIGINT) }
+                    else { a.stop(.Quit { code: 128 + sig.to_u8() }, SIGTERM) }
+                } else if e.filter == std.os.EVFILT_WRITE { a.pass_on() }
+                else if a.input.tty && e.ident == 0 && e.flags & std.os.EV_EOF != 0 {
+                    let _ = arm(kq, 0, std.os.EVFILT_READ, std.os.EV_DELETE, 0)
+                    a.stop(.Quit { code: 129 }, SIGTERM)
+                }
+                else if e.filter == std.os.EVFILT_READ && e.ident == 0 { a.typed() }
+                else if e.filter == std.os.EVFILT_READ { a.changed(stream.read()) }
+            }
+            if a.input.ready && a.running() { a.typed() }
+            a.look()
+            if a.due is .Some(at) { if now() >= at { a.restart("restarting due to changes...") } }
+            a.settle()
+        }
+        // The stream's thread ends with the process.
+        a.leave ?? 0
+    }
+}
+
+/// Whether the kernel can tell when this descriptor has something to read: terminals, pipes and
+/// sockets, not files.
+fn waits(fd: i32) -> bool needs { std.os.Libc } {
+    let st = std.sys.stat_of(0, 0)
+    let _ = std.os.Libc.fstat(fd, mut st) ?? 0
+    std.sys.stat_mode(st) & 0xF000 != 0x8000
+}

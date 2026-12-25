@@ -1,0 +1,9 @@
+build/
+.blood/
+/nodemon-blood
+*.o
+.env
+.env.*
+.DS_Store
+*.log
+.blood/

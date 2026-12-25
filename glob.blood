@@ -1,0 +1,212 @@
+/// Shell globs over whole paths, with the subset of minimatch's rules that nodemon patterns use:
+/// `*`, `?`, `[a-z]`, `[!x]`, `{a,b}`, `\` and `**` for any number of folders. Dotfiles match.
+namespace nodemon.glob
+
+pub struct Glob {
+    /// One entry per brace alternative, split at `/`.
+    priv alts: Vec<Vec<str>>
+}
+
+pub fn Glob.new(pattern: str) -> Glob {
+    let alts: Vec<Vec<str>> = []
+    for p in braces(pattern) { alts.push(split_path(p)) }
+    Glob { alts }
+}
+
+pub fn Glob.matches(g: Glob, path: str) -> bool {
+    let segs = split_path(path)
+    for a in g.alts {
+        if walk(a, 0, segs, 0) { return true }
+    }
+    false
+}
+
+/// Splits at `/`; repeated slashes count as one, a leading slash gives an empty first segment.
+fn split_path(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let n = p.len()
+    let i: u64 = 0
+    while i < n {
+        if p.byte(i) == '/' {
+            if i > from || from == 0 { out.push(p[from..i].clone()) }
+            while i < n && p.byte(i) == '/' { i += 1 }
+            from = i
+        } else { i += 1 }
+    }
+    if from < n { out.push(p[from..n].clone()) }
+    out
+}
+
+/// Expands `{a,b}` groups, nested ones too. A group without a comma stays literal.
+fn braces(p: str) -> Vec<str> {
+    let n = p.len()
+    let open: u64 = 0
+    while open < n {
+        let c = p.byte(open)
+        if c == '\\' { open += 2; continue }
+        if c != '{' { open += 1; continue }
+        let cuts: Vec<u64> = [open]
+        let depth: u64 = 0
+        let i = open
+        let close: u64 = 0
+        while i < n {
+            let d = p.byte(i)
+            if d == '\\' { i += 2; continue }
+            if d == '{' { depth += 1 }
+            if d == '}' {
+                depth -= 1
+                if depth == 0 { close = i; break }
+            }
+            if d == ',' && depth == 1 { cuts.push(i) }
+            i += 1
+        }
+        if close == 0 || cuts.len() == 1 { open += 1; continue }
+        cuts.push(close)
+        let out: Vec<str> = []
+        for k in 0..cuts.len() - 1 {
+            let one = p[0..open].clone()
+            one.push(p[cuts[k] + 1..cuts[k + 1]])
+            one.push(p[close + 1..n])
+            for e in braces(one) { out.push(e.clone()) }
+        }
+        return out
+    }
+    [p.clone()]
+}
+
+fn walk(pat: Vec<str>, pi: u64, path: Vec<str>, si: u64) -> bool {
+    let p = pi
+    let s = si
+    while p < pat.len() {
+        if pat[p] == "**" {
+            while p < pat.len() && pat[p] == "**" { p += 1 }
+            // A trailing `**` needs something to match, as `dir/**` does not match `dir`.
+            if p == pat.len() { return s < path.len() }
+            for k in s..path.len() {
+                if walk(pat, p, path, k) { return true }
+            }
+            return false
+        }
+        if s >= path.len() || !segment(pat[p], 0, path[s], 0) { return false }
+        p += 1
+        s += 1
+    }
+    s == path.len()
+}
+
+/// The length in bytes of the character at `i`.
+fn char_len(s: str, i: u64) -> u64 {
+    let k = i + 1
+    while k < s.len() && s.byte(k) & 0xC0 == 0x80 { k += 1 }
+    k - i
+}
+
+fn segment(pat: str, pi: u64, text: str, ti: u64) -> bool {
+    if text.len() == 0 || pat.len() == 0 { return text.len() == pat.len() }
+    let p = pi
+    let t = ti
+    // Where to resume after the last `*`, which is enough because later stars absorb the rest.
+    let star = false
+    let star_p: u64 = 0
+    let star_t: u64 = 0
+    while t < text.len() {
+        let step: u64 = 0
+        let next = p
+        if p < pat.len() {
+            let c = pat.byte(p)
+            if c == '*' {
+                star = true
+                p += 1
+                star_p = p
+                star_t = t
+                continue
+            }
+            if c == '?' {
+                step = char_len(text, t)
+                next = p + 1
+            } else if c == '[' && class_end(pat, p) > 0 {
+                let end = class_end(pat, p)
+                if in_class(pat, p + 1, end, text, t) { step = char_len(text, t) }
+                next = end + 1
+            } else {
+                let at = if c == '\\' && p + 1 < pat.len() { p + 1 } else { p }
+                if pat.byte(at) == text.byte(t) { step = 1 }
+                next = at + 1
+            }
+        }
+        if step > 0 {
+            t += step
+            p = next
+        } else if star {
+            star_t += char_len(text, star_t)
+            t = star_t
+            p = star_p
+        } else { return false }
+    }
+    while p < pat.len() && pat.byte(p) == '*' { p += 1 }
+    p == pat.len()
+}
+
+/// The index of the `]` that closes the class at `open`, or 0 when there is none.
+fn class_end(pat: str, open: u64) -> u64 {
+    let i = open + 1
+    if i < pat.len() && (pat.byte(i) == '!' || pat.byte(i) == '^') { i += 1 }
+    if i < pat.len() && pat.byte(i) == ']' { i += 1 }
+    while i < pat.len() {
+        if pat.byte(i) == ']' { return i }
+        i += 1
+    }
+    0
+}
+
+fn in_class(pat: str, from: u64, end: u64, text: str, at: u64) -> bool {
+    let i = from
+    let negate = pat.byte(i) == '!' || pat.byte(i) == '^'
+    if negate { i += 1 }
+    let c = std.text.decode_char(text, at).c
+    let hit = false
+    while i < end {
+        let lo = std.text.decode_char(pat, i).c
+        i += char_len(pat, i)
+        let hi = lo
+        if i + 1 < end && pat.byte(i) == '-' {
+            hi = std.text.decode_char(pat, i + 1).c
+            i += 1 + char_len(pat, i + 1)
+        }
+        if c >= lo && c <= hi { hit = true }
+    }
+    hit != negate
+}
+
+fn m(pattern: str, path: str) -> bool { Glob.new(pattern).matches(path) }
+
+test "stars stay inside one folder and double stars cross them" {
+    assert m("**/*.js", "/a/b/c.js")
+    assert m("**/*.js", "c.js")
+    assert !m("/a/*.js", "/a/b/c.js")
+    assert m("/a/**/*", "/a/b/c.js")
+    assert m("/a/**/*", "/a/c")
+    assert !m("/a/**/*", "/a")
+    assert m("**/node_modules/**", "/a/node_modules/x/y.js")
+    assert !m("**/node_modules/**", "/a/node_modules")
+    assert !m("**/node_modules/**", "/a/node_modules2/x")
+    assert m("**/**/.git/**", "/a/.git/HEAD")
+    assert m("**//other/**/*", "/other/x.js")
+    assert m("a/**/b/**/c", "a/1/b/2/b/3/c")
+}
+
+test "one segment" {
+    assert m("*.*", ".env") && m("*", "a") && m("a*b*c", "aXbYbZc")
+    assert !m("*.*", "Makefile") && !m("a*b", "ac")
+    assert m("?.js", "a.js") && !m("?.js", "ab.js") && m("?.js", "\u{e9}.js")
+    assert m("[a-c].js", "b.js") && !m("[a-c].js", "d.js")
+    assert m("[!a-c].js", "d.js") && !m("[^a-c].js", "a.js") && m("[]]x", "]x")
+    assert m("a[b", "a[b") && m("\\*x", "*x") && !m("\\*x", "ax")
+}
+
+test "brace groups" {
+    assert m("*.{js,ts}", "a.ts") && !m("*.{js,ts}", "a.css")
+    assert m("{a,b{c,d}}/x", "bd/x") && m("{a}", "{a}") && m("{a,}b", "b")
+    assert m("{lib,src/x}/*.js", "src/x/a.js")
+}
