@@ -1,0 +1,236 @@
+/// Decides which changed files matter. The watch and ignore patterns are rewritten the way
+/// nodemon's lib/monitor/match.js does it, so the same patterns select the same files.
+namespace nodemon.rules
+
+/// A folder (or one file) to observe.
+pub struct Root {
+    /// The path as the patterns see it.
+    pub path: str
+    /// The path with symbolic links resolved, which is how FSEvents names it.
+    pub real: str
+    pub file: bool
+}
+
+struct WatchRule {
+    glob: nodemon.glob.Glob
+    /// The last part of the pattern: a file with exactly this name skips the extension check.
+    base: str
+    /// Patterns that end in `*.*`, other than the default one, skip it too.
+    any_ext: bool
+}
+
+pub struct Rules {
+    pub roots: Vec<Root>
+    watch: Vec<WatchRule>
+    ignore: Vec<nodemon.glob.Glob>
+    /// Empty means every extension.
+    exts: Vec<str>
+    /// Set when a watched path itself has a hidden part, such as `.config`.
+    dotfiles: bool
+}
+
+fn resolve(cwd: str, p: str) -> str {
+    std.path.normalize(if p.starts_with("/") { p.clone() } else { "$cwd/$p" })
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Dir } catch { _ => false }
+}
+
+fn basename(p: str) -> str {
+    let i = p.len()
+    while i > 0 && p.byte(i - 1) != '/' { i -= 1 }
+    p[i..p.len()].clone()
+}
+
+fn dirname(p: str) -> str {
+    let i = p.len()
+    while i > 0 && p.byte(i - 1) != '/' { i -= 1 }
+    if i <= 1 { "/" } else { p[0..i - 1].clone() }
+}
+
+fn wildcard_at(p: str) -> Option<u64> {
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if c == '?' || c == '*' || c == '{' || c == '[' { return .Some(i) }
+    }
+    .None
+}
+
+/// Expands a folder to everything below it and completes patterns such as `lib/*`.
+fn widen(cwd: str, given: str) -> str needs { std.sys.Fs } {
+    if given == "." || given == ".*" { return "*.*" }
+    let full = resolve(cwd, given)
+    if is_dir(full) { return if full == "/" { "/**/*" } else { "$full/**/*" } }
+    let r = given.clone()
+    if r.ends_with("/") { r.push("*") }
+    if !r.ends_with("**/*") && r.ends_with("*") && !r.contains("*.") && !r.ends_with("**") { r.push("*/*") }
+    r
+}
+
+/// Turns a widened rule into a pattern for absolute paths.
+fn anchor(cwd: str, rule: str, relative_dot: bool) -> str {
+    if rule.starts_with(cwd) { return rule.clone() }
+    if relative_dot && rule.starts_with(".") { return resolve(cwd, rule) }
+    "**/$rule"
+}
+
+/// Rules may carry a `#` comment; `\#` is a literal one.
+fn strip_comment(rule: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < rule.len() {
+        if rule.byte(i) == '#' {
+            if i > 0 && rule.byte(i - 1) == '\\' {
+                out.push(rule[from..i - 1])
+                from = i
+            } else { break }
+        }
+        i += 1
+    }
+    out.push(rule[from..i])
+    out.trim().clone()
+}
+
+pub fn Rules.new(cwd: str, watch: Vec<str>, ignore: Vec<str>, exts: Vec<str>) -> Rules needs { std.sys.Fs } {
+    let r = Rules { roots: [], watch: [], ignore: [], exts: exts.clone(), dotfiles: false }
+    for raw in watch {
+        let given = strip_comment(raw)
+        if given.len() == 0 { continue }
+        let full = resolve(cwd, if given == "." || given == ".*" { "*.*" } else { given })
+        let base = match wildcard_at(full) {
+            .Some(at) => if is_dir(full) { full.clone() } else { dirname("${full[0..at]}x") }
+            .None => full.clone()
+        }
+        r.add_root(base)
+        let pattern = anchor(cwd, widen(cwd, given), true)
+        r.watch.push(WatchRule {
+            glob: nodemon.glob.Glob.new(pattern)
+            base: basename(pattern)
+            any_ext: pattern.ends_with("*.*") && pattern != "**/*.*"
+        })
+    }
+    for raw in ignore {
+        let given = strip_comment(raw)
+        if given.len() == 0 { continue }
+        r.ignore.push(nodemon.glob.Glob.new(anchor(cwd, widen(cwd, given), true)))
+    }
+    r
+}
+
+/// Paths that do not exist are left out, as nodemon does.
+fn Rules.add_root(mut r: Rules, path: str) needs { std.sys.Fs } {
+    for known in r.roots { if known.path == path { return } }
+    try {
+        let dir = std.sys.Fs.stat(path)?.kind is .Dir
+        if path.contains("/.") { r.dotfiles = true }
+        r.roots.push(Root { path: path.clone(), real: std.sys.Fs.resolve(path)?, file: !dir })
+    } catch { _ => {} }
+}
+
+/// The folders FSEvents has to report on: a single file is observed through its folder, so that
+/// editors which replace the file are noticed.
+pub fn Rules.folders(r: Rules) -> Vec<str> {
+    let out: Vec<str> = []
+    for root in r.roots {
+        let dir: str = if root.file { dirname(root.real) } else { root.real.clone() }
+        let covered = false
+        for o in out { if o == dir || o == "/" || dir.starts_with("$o/") { covered = true } }
+        if !covered { out.push(dir) }
+    }
+    out
+}
+
+/// Whether a change to this file, named as FSEvents names it, asks for a restart. The answer is
+/// the path as the user would write it.
+pub fn Rules.wants(r: Rules, real: str) -> Option<str> {
+    for root in r.roots {
+        let path: str = ""
+        if real == root.real { path = root.path.clone() }
+        else if root.file { continue }
+        else if root.real == "/" { path = real.clone() }
+        else if real.starts_with("${root.real}/") { path = "${root.path}${real[root.real.len()..real.len()]}" }
+        else { continue }
+        if r.accepts(path) { return .Some(path) }
+    }
+    .None
+}
+
+fn Rules.accepts(r: Rules, path: str) -> bool {
+    if !r.dotfiles && path.contains("/.") { return false }
+    for g in r.ignore { if g.matches(path) { return false } }
+    let base = basename(path)
+    for w in r.watch {
+        if !w.glob.matches(path) { continue }
+        if w.any_ext || w.base == base || r.exts.len() == 0 { return true }
+        for e in r.exts { if base.ends_with(".$e") { return true } }
+    }
+    false
+}
+
+/// Whether a file in this folder could matter: used when a whole folder is moved away, because
+/// FSEvents then names only the folder.
+pub fn Rules.wants_folder(r: Rules, real: str) -> bool {
+    r.wants("$real/x.${if r.exts.len() > 0 { r.exts[0].clone() } else { "x" }}") is .Some(_)
+}
+
+/// Whether an existing folder, just moved into place, holds a file that matters.
+pub fn Rules.holds_wanted(r: Rules, real: str, mut budget: u64) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(real) ?? []
+    for e in entries {
+        if budget == 0 { return true }
+        budget -= 1
+        let p = "$real/${e.name}"
+        if e.kind is .Dir {
+            if r.wants_folder(p) && r.holds_wanted(p, mut budget) { return true }
+        } else if r.wants(p) is .Some(_) { return true }
+    }
+    false
+}
+
+fn sample(watch: Vec<str>, ignore: Vec<str>, exts: Vec<str>) -> Rules {
+    provide { std.sys.MemFs } {
+        for f in ["/p/app.js", "/p/lib/a.js", "/p/.git/x", "/other/b.js"] {
+            let _ = try { std.sys.Fs.make_dir_all(dirname(f))?; std.sys.write_text(f, "x")? } catch { _ => {} }
+        }
+        Rules.new("/p", watch, ignore, exts)
+    }
+}
+
+fn yes(r: Rules, path: str) -> bool { r.wants(path) is .Some(_) }
+
+test "default rules use the extension list and skip hidden and ignored folders" {
+    let r = sample(["*.*"], ["**/.git/**", "**/node_modules/**"], ["js", "json"])
+    assert r.folders() == ["/p"]
+    assert yes(r, "/p/app.js") && yes(r, "/p/lib/deep/b.json")
+    assert !yes(r, "/p/app.css") && !yes(r, "/p/js") && !yes(r, "/other/b.js") && !yes(r, "/p2/a.js")
+    assert !yes(r, "/p/node_modules/m/i.js") && !yes(r, "/p/.hidden/a.js") && !yes(r, "/p/.a.js")
+    assert r.wants_folder("/p/lib") && !r.wants_folder("/p/node_modules/x")
+}
+
+test "folders, single files and patterns" {
+    let dir = sample(["lib"], [], ["js"])
+    assert yes(dir, "/p/lib/a.js") && yes(dir, "/p/lib/x/a.js") && !yes(dir, "/p/app.js") && !yes(dir, "/p/lib/a.ts")
+    let outside = sample(["../other"], [], ["js"])
+    assert outside.folders() == ["/other"] && yes(outside, "/other/b.js")
+    let file = sample(["app.js"], [], ["ts"])
+    assert file.folders() == ["/p"] && yes(file, "/p/app.js") && !yes(file, "/p/b.js") && !yes(file, "/p/lib/app.js")
+    let any = sample(["lib/*.*"], [], ["js"])
+    assert yes(any, "/p/lib/a.css") && !yes(any, "/p/lib/x/a.css") && !yes(any, "/p/app.js")
+    let star = sample(["./lib/*.js"], [], ["js"])
+    assert yes(star, "/p/lib/a.js") && !yes(star, "/p/lib/x/a.js")
+    assert sample(["missing"], [], ["js"]).folders().len() == 0
+}
+
+test "ignore rules win over watch rules" {
+    let r = sample(["*.*"], ["lib/", "*.test.js", "\\#x.js", "# note"], ["js"])
+    assert yes(r, "/p/app.js") && !yes(r, "/p/lib/a.js") && !yes(r, "/p/src/a.test.js") && !yes(r, "/p/#x.js")
+    let one = sample(["*.*"], ["./app.js"], [])
+    assert !yes(one, "/p/app.js") && yes(one, "/p/src/app.js") && yes(one, "/p/x.css")
+}
+
+test "a hidden watched folder turns hidden files on" {
+    let r = sample([".git"], [], [])
+    assert yes(r, "/p/.git/x")
+}

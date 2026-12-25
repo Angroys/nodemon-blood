@@ -1,0 +1,17 @@
+/// `nodemon-blood`: runs a command and restarts it when files change. macOS only: file events come
+/// from FSEvents and everything is waited for on one kqueue.
+Package {
+    name: "nodemon"
+    version: "0.1.0"
+    entry: "nodemon.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "CFStringCreateWithBytes", "CFArrayCreate", "FSEvent*", "dispatch_queue_create",
+            "nodemon_fs_event", "write", "strlen", "chdir", "isatty",
+            "proc_listpgrppids", "proc_listchildpids", "proc_pidinfo"
+        ]
+        macos: Link { frameworks: ["CoreFoundation", "CoreServices"] }
+    }
+}

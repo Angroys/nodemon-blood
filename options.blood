@@ -1,0 +1,470 @@
+/// Command line, configuration files and the command they lead to. Follows nodemon's lib/cli and
+/// lib/config: the command line wins over the local file, which wins over the one in HOME.
+namespace nodemon.options
+
+pub struct Bad { pub why: str }
+
+pub struct Pair { pub key: str, pub value: str }
+
+/// Everything a user can set. `None` and empty lists mean "not set here".
+pub struct Settings {
+    pub script: str = ""
+    /// Where the script stood among the other arguments.
+    pub script_at: Option<u64> = .None
+    pub args: Vec<str> = []
+    pub exec: Option<str> = .None
+    pub exec_args: Vec<str> = []
+    pub ext: Option<str> = .None
+    pub watch: Vec<str> = []
+    pub watch_off: bool = false
+    pub ignore: Vec<str> = []
+    pub ignore_root: Option<Vec<str>> = .None
+    pub exec_map: Vec<Pair> = []
+    pub env: Vec<Pair> = []
+    pub delay_ms: Option<u64> = .None
+    pub signal: Option<str> = .None
+    pub restartable: Option<str> = .None
+    pub stdin: Option<bool> = .None
+    pub verbose: Option<bool> = .None
+    pub quiet: Option<bool> = .None
+    pub colours: Option<bool> = .None
+    pub on_change_only: Option<bool> = .None
+    pub exit_crash: Option<bool> = .None
+    pub config: str = ""
+    pub cwd: str = ""
+    pub help: bool = false
+    pub version: bool = false
+    /// Settings that were understood but do nothing here.
+    pub unsupported: Vec<str> = []
+}
+
+pub const IGNORED_FOLDERS: [str; 6] = [".git", ".nyc_output", ".sass-cache", "bower_components", "coverage", "node_modules"]
+
+fn first<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match a { .Some(v) => .Some(v.clone()), .None => b.clone() }
+}
+
+fn either<T: std.Clone>(a: Vec<T>, b: Vec<T>) -> Vec<T> { if a.len() > 0 { a.clone() } else { b.clone() } }
+
+fn both<T: std.Clone>(a: Vec<T>, b: Vec<T>) -> Vec<T> {
+    let out = a.clone()
+    for x in b { out.push(x.clone()) }
+    out
+}
+
+/// `hi` with the gaps filled from `lo`.
+pub fn merge(hi: Settings, lo: Settings) -> Settings {
+    let own = hi.script.len() > 0
+    Settings {
+        script: if own { hi.script.clone() } else { lo.script.clone() }
+        script_at: first(hi.script_at, lo.script_at)
+        args: either(hi.args, lo.args)
+        exec: first(hi.exec, lo.exec)
+        exec_args: if hi.exec is .Some(_) { hi.exec_args.clone() } else { lo.exec_args.clone() }
+        ext: first(hi.ext, lo.ext)
+        watch: either(hi.watch, lo.watch)
+        watch_off: hi.watch.len() == 0 && (hi.watch_off || lo.watch_off)
+        ignore: either(hi.ignore, lo.ignore)
+        ignore_root: first(hi.ignore_root, lo.ignore_root)
+        exec_map: both(hi.exec_map, lo.exec_map)
+        env: both(hi.env, lo.env)
+        delay_ms: first(hi.delay_ms, lo.delay_ms)
+        signal: first(hi.signal, lo.signal)
+        restartable: first(hi.restartable, lo.restartable)
+        stdin: first(hi.stdin, lo.stdin)
+        verbose: first(hi.verbose, lo.verbose)
+        quiet: first(hi.quiet, lo.quiet)
+        colours: first(hi.colours, lo.colours)
+        on_change_only: first(hi.on_change_only, lo.on_change_only)
+        exit_crash: first(hi.exit_crash, lo.exit_crash)
+        config: hi.config.clone()
+        cwd: hi.cwd.clone()
+        help: hi.help
+        version: hi.version
+        unsupported: both(hi.unsupported, lo.unsupported)
+    }
+}
+
+/// Seconds, or milliseconds with an `ms` suffix. nodemon turns nonsense into 0; this refuses it.
+pub fn parse_delay(text: str) -> u64 fails { Bad } {
+    let t = text.trim().clone()
+    let scale: f64 = 1000.0
+    if t.ends_with("ms") { t = t[0..t.len() - 2].clone(); scale = 1.0 }
+    else if t.ends_with("s") { t = t[0..t.len() - 1].clone() }
+    let v = std.num.parse_f64(t) catch { _ => fail Bad { why: "\"$text\" is not a delay; use 2.5 or 2500ms" } }
+    if !(v >= 0.0 && v <= 86_400.0 * 1000.0) { fail Bad { why: "\"$text\" is not a delay; use 2.5 or 2500ms" } }
+    (v * scale).to_u64()
+}
+
+/// The signals macOS defines, in the order of their numbers from 1.
+const SIGNALS: [str; 31] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE", "KILL", "BUS", "SEGV", "SYS", "PIPE", "ALRM", "TERM",
+    "URG", "STOP", "TSTP", "CONT", "CHLD", "TTIN", "TTOU", "IO", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "INFO",
+    "USR1", "USR2"
+]
+
+/// Accepts `SIGTERM`, `TERM` and `15`.
+pub fn signal_number(name: str) -> i32 fails { Bad } {
+    let bare: str = if name.starts_with("SIG") { name[3..name.len()].clone() } else { name.clone() }
+    for i in 0..31 { if SIGNALS[i] == bare { return i.to_i32() + 1 } }
+    let n = std.num.parse_u64(bare) ?? 0
+    if n >= 1 && n <= 31 { return n.to_i32() }
+    fail Bad { why: "unknown signal \"$name\"" }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The first argument that names an existing file is the script. Arguments that are not options
+/// here go to the command, before or after the script, as they were given.
+pub fn parse_args(argv: Vec<str>) -> Settings needs { std.sys.Fs } fails { Bad } {
+    let s = Settings {}
+    // --cwd decides where the script is looked up, wherever it stands.
+    let base: str = ""
+    for i in 0..argv.len() {
+        if argv[i] == "--" { break }
+        if argv[i] == "--cwd" && i + 1 < argv.len() { base = argv[i + 1].clone() }
+    }
+    let look = true
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i].clone()
+        let i0 = i
+        i += 1
+        if s.script.len() == 0 && a.len() > 0 && (a == "." || exists(if base.len() > 0 && !a.starts_with("/") { "$base/$a" } else { a.clone() })) {
+            s.script = a.clone()
+            s.script_at = .Some(s.args.len())
+            continue
+        }
+        if !look { s.args.push(a.clone()); continue }
+        if a == "--" { s.script_at = .Some(s.args.len()); look = false; continue }
+
+        let known = true
+        if a == "--help" || a == "-h" || a == "-?" { s.help = true }
+        else if a == "--version" || a == "-v" { s.version = true }
+        else if a == "--verbose" || a == "-V" { s.verbose = .Some(true) }
+        else if a == "--quiet" || a == "-q" { s.quiet = .Some(true) }
+        else if a == "--exitcrash" { s.exit_crash = .Some(true) }
+        else if a == "--no-stdin" || a == "-I" { s.stdin = .Some(false) }
+        else if a == "--on-change-only" || a == "-C" { s.on_change_only = .Some(true) }
+        else if a == "--no-colours" || a == "--no-colors" { s.colours = .Some(false) }
+        else if a == "--spawn" || a == "--no-update-notifier" || a == "--js" {}
+        else if a == "--legacy-watch" || a == "-L" || a == "--dump" { s.unsupported.push(a.clone()) }
+        else { known = false }
+        if known { continue }
+
+        let takes = false
+        for o in ["--config", "--watch", "-w", "--ignore", "-i", "--delay", "-d", "--exec", "-x", "--ext", "-e", "--signal", "-s", "--cwd", "--polling-interval", "-P"] {
+            if a == o { takes = true }
+        }
+        if !takes { s.args.push(a.clone()); continue }
+        if i >= argv.len() { fail Bad { why: "${argv[i0]} needs a value" } }
+        let v = argv[i].clone()
+        i += 1
+        if a == "--config" { s.config = v.clone() }
+        else if a == "--watch" || a == "-w" { s.watch.push(v.clone()) }
+        else if a == "--ignore" || a == "-i" { s.ignore.push(v.clone()) }
+        else if a == "--delay" || a == "-d" { s.delay_ms = .Some(parse_delay(v)?) }
+        else if a == "--exec" || a == "-x" { s.exec = .Some(v.clone()) }
+        else if a == "--ext" || a == "-e" { s.ext = .Some(v.clone()) }
+        else if a == "--signal" || a == "-s" { s.signal = .Some(v.clone()) }
+        else if a == "--cwd" { s.cwd = v.clone() }
+        else { s.unsupported.push(a.clone()) }
+    }
+    s
+}
+
+fn strings(v: std.json.Value, key: str) -> Vec<str> fails { Bad } {
+    if v.as_str() is .Some(one) { return [one] }
+    if !v.is_array() { fail Bad { why: "\"$key\" must be a string or a list of strings" } }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { break }
+        let .Some(text) = item.as_str() else { fail Bad { why: "\"$key\" must be a string or a list of strings" } }
+        out.push(text)
+    }
+    out
+}
+
+fn text_of(v: std.json.Value, key: str) -> str fails { Bad } {
+    let .Some(t) = v.as_str() else { fail Bad { why: "\"$key\" must be a string" } }
+    t
+}
+
+fn bool_of(v: std.json.Value, key: str) -> Option<bool> fails { Bad } {
+    let .Some(b) = v.as_bool() else { fail Bad { why: "\"$key\" must be true or false" } }
+    .Some(b)
+}
+
+/// Numbers and booleans become the text the environment holds.
+fn pairs(v: std.json.Value, key: str) -> Vec<Pair> fails { Bad } {
+    match v {
+        .Object { keys, values } => {
+            let out: Vec<Pair> = []
+            for i in 0..keys.len() {
+                let text = values[i].as_str() ?? values[i].encode()
+                out.push(Pair { key: keys[i].clone(), value: text })
+            }
+            out
+        }
+        _ => fail Bad { why: "\"$key\" must be an object" }
+    }
+}
+
+pub fn parse_config(json: str) -> Settings fails { Bad } {
+    let bom = "\u{feff}"
+    let body: str = if json.starts_with(bom) { json[bom.len()..json.len()].clone() } else { json.clone() }
+    let v = std.json.Value.parse(body) catch { _ => fail Bad { why: "not valid JSON" } }
+    from_value(v)?
+}
+
+/// The `nodemonConfig` part of a package.json, or nothing.
+pub fn parse_package(json: str) -> Settings fails { Bad } {
+    let v = std.json.Value.parse(json) catch { _ => fail Bad { why: "not valid JSON" } }
+    match v.get_view("nodemonConfig") { .Some(c) => from_value(c)?, .None => Settings {} }
+}
+
+fn from_value(v: std.json.Value) -> Settings fails { Bad } {
+    let s = Settings {}
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { s.set(keys[i], values[i])? }
+        }
+        _ => fail Bad { why: "the configuration must be a JSON object" }
+    }
+    s
+}
+
+fn Settings.set(mut s: Settings, key: str, v: std.json.Value) fails { Bad } {
+    if v.is_null() { return }
+    match key {
+        "script" => s.script = text_of(v, key)?
+        "args" => s.args = strings(v, key)?
+        "exec" => {
+            // A list holds the program and its arguments.
+            let parts = strings(v, key)?
+            if parts.len() > 0 { s.exec = .Some(parts[0].clone()) }
+            s.exec_args = []
+            for k in 1..std.num.max<u64>(parts.len(), 1) { s.exec_args.push(parts[k].clone()) }
+        }
+        "ext" => s.ext = .Some(std.text.join(strings(v, key)?, ","))
+        "watch" => if v.as_bool() is .Some(on) { s.watch_off = !on } else { s.watch = strings(v, key)? }
+        "ignore" => s.ignore = strings(v, key)?
+        "ignoreRoot" => s.ignore_root = .Some(strings(v, key)?)
+        "execMap" => s.exec_map = pairs(v, key)?
+        "env" => s.env = pairs(v, key)?
+        "delay" => match v.as_f64() {
+            .Some(ms) => {
+                if !(ms >= 0.0 && ms <= 86_400_000.0) { fail Bad { why: "\"delay\" is out of range" } }
+                s.delay_ms = .Some(ms.to_u64())
+            }
+            .None => s.delay_ms = .Some(parse_delay(text_of(v, key)?)?)
+        }
+        "signal" => s.signal = .Some(text_of(v, key)?)
+        "restartable" => s.restartable = .Some(if v.as_bool() is .Some(on) { if on { "rs" } else { "" } } else { text_of(v, key)? })
+        "stdin" => s.stdin = bool_of(v, key)?
+        "verbose" => s.verbose = bool_of(v, key)?
+        "quiet" => s.quiet = bool_of(v, key)?
+        "colours" => s.colours = bool_of(v, key)?
+        "runOnChangeOnly" => s.on_change_only = bool_of(v, key)?
+        "exitCrash" => s.exit_crash = bool_of(v, key)?
+        "exitcrash" => s.exit_crash = bool_of(v, key)?
+        "events" => s.unsupported.push("events")
+        "legacyWatch" => if v.as_bool() == .Some(true) { s.unsupported.push("legacyWatch") }
+        "watchOptions" => s.unsupported.push("watchOptions")
+        "nodeArgs" => s.unsupported.push("nodeArgs")
+        _ => {}
+    }
+}
+
+/// What to run and which extensions matter.
+pub struct Plan {
+    /// A command line for `sh -c`; empty when there is nothing to run.
+    pub command: str
+    /// The program, for messages.
+    pub program: str
+    pub exts: Vec<str>
+}
+
+/// Adds the extension to a script given without one, when only that file exists.
+fn expand_script(script: str, ext: str) -> str needs { std.sys.Fs } {
+    let dot = if ext.len() > 0 { ".$ext" } else { ".js" }
+    if script.contains(dot) || exists(script) || !exists("$script$dot") { return script.clone() }
+    "$script$dot"
+}
+
+fn extension(script: str) -> str {
+    let i = script.len()
+    while i > 0 {
+        i -= 1
+        let c = script.byte(i)
+        if c == '/' { return "" }
+        if c == '.' {
+            // `.env` has no extension.
+            if i == 0 || script.byte(i - 1) == '/' { return "" }
+            return script[i + 1..script.len()].clone()
+        }
+    }
+    ""
+}
+
+/// `.js, *.css` and `js,css` mean the same.
+fn split_exts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.replace("*", ",").replace(" ", ",").split(",") {
+        let e: str = if part.starts_with(".") { part[1..part.len()].clone() } else { part.clone() }
+        if e.len() > 0 { out.push(e) }
+    }
+    out
+}
+
+/// Keeps an argument whole when the shell reads it. nodemon leaves `$`, `;` and quotes to the
+/// shell; here an argument reaches the program as it was typed.
+fn quote(arg: str) -> str {
+    let plain = arg.len() > 0
+    for i in 0..arg.len() {
+        let c = arg.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128 || "-_./=:,@%+".contains(arg_char(c))
+        if !ok { plain = false }
+    }
+    if plain { arg.clone() } else { "'${arg.replace("'", "'\\''")}'" }
+}
+
+fn arg_char(c: u8) -> str { std.text.from_utf8([c]) ?? "\0" }
+
+pub fn plan(s: Settings, cwd: str) -> Plan needs { std.sys.Fs } {
+    let script = s.script.clone()
+    let at = s.script_at
+    let args = s.args.clone()
+    let lead = s.exec_args.clone()
+    let exec = s.exec.clone()
+    let pkg = std.json.Value.parse(std.sys.Fs.read_text("$cwd/package.json") ?? "null") ?? std.json.Value.Null
+    let main: Option<str> = match pkg.get_view("main") { .Some(m) => m.as_str(), .None => .None }
+
+    if script.len() == 0 && exec is .None && main is .None && exists("$cwd/index.js") {
+        // Options for node itself may stand before the `--`.
+        let n = std.num.min<u64>(at ?? args.len(), args.len())
+        let rest: Vec<str> = []
+        for i in 0..args.len() { if i < n { lead.push(args[i].clone()) } else { rest.push(args[i].clone()) } }
+        args = rest
+        script = "index.js"
+        at = .None
+    }
+    let want_ext = split_exts(s.ext ?? "")
+    if script.len() == 0 && args.len() > 0 {
+        let e: str = if want_ext.len() > 0 { want_ext[0].clone() } else { "" }
+        let found = expand_script(args[0], e)
+        if found != args[0] {
+            script = found
+            let rest: Vec<str> = []
+            for i in 1..args.len() { rest.push(args[i].clone()) }
+            args = rest
+        }
+    }
+    if script.len() == 0 && exec is .None {
+        if main is .Some(m) { script = m.clone(); at = first(at, .Some(args.len())) }
+        else if pkg.get_view("scripts") is .Some(scripts) {
+            let start: str = match scripts.get_view("start") { .Some(c) => c.as_str() ?? "", .None => "" }
+            let loops = false
+            for w in start.split(" ") { if w == "nodemon" || w == "nodemon-blood" { loops = true } }
+            if start.len() > 0 && !loops { exec = .Some(start) }
+        }
+    }
+
+    let own = extension(script)
+    let exts: Vec<str> = []
+    if s.ext is .Some(_) { exts = want_ext.clone() }
+    else if own == "" || own == "js" || own == "mjs" || own == "cjs" { exts = ["js", "mjs", "cjs", "json"] }
+    else { exts = [own.clone(), "json"] }
+
+    if exec is .None {
+        for p in s.exec_map { if p.key == own && exec is .None { exec = .Some(p.value.clone()) } }
+    }
+    if exec is .None {
+        for p in [("py", "python"), ("rb", "ruby"), ("ts", "ts-node"), ("coffee", "coffee"), ("litcoffee", "coffee")] {
+            if p.0 == own { exec = .Some(p.1.clone()) }
+        }
+    }
+    if exec is .None && script.len() == 0 { return Plan { command: "", program: "", exts } }
+
+    let program = exec ?? "node"
+    let name = script.clone()
+    if program.contains("{{filename}}") { script = "" }
+    program = program.replace("{{filename}}", quote(name)).replace("{{pwd}}", quote(cwd))
+    let swapped: Vec<str> = []
+    for a in lead {
+        if a.contains("{{filename}}") { script = "" }
+        swapped.push(a.replace("{{filename}}", name).replace("{{pwd}}", cwd))
+    }
+    if script.len() > 0 { script = expand_script(script, if exts.len() > 0 { exts[0].clone() } else { "" }) }
+
+    let line = program.clone()
+    for a in swapped { line.push(" ${quote(a)}") }
+    let slot = std.num.min<u64>(at ?? 0, args.len())
+    for i in 0..args.len() + 1 {
+        if i == slot && script.len() > 0 { line.push(" ${quote(script)}") }
+        if i < args.len() { line.push(" ${quote(args[i])}") }
+    }
+    Plan { command: line.trim().clone(), program, exts }
+}
+
+fn line(argv: Vec<str>, files: Vec<(str, str)>) -> str {
+    provide { std.sys.MemFs } {
+        for f in files { let _ = try { std.sys.write_text(f.0, f.1)? } catch { _ => {} } }
+        let s = parse_args(argv) catch { Bad { why } => return why.clone() }
+        let p = plan(s, "")
+        "${p.command} | ${std.text.join(p.exts, ",")}"
+    }
+}
+
+test "finds the script and the program" {
+    let js: Vec<(str, str)> = [("app.js", "x"), ("app.py", "x"), ("my app.py", "x")]
+    assert line(["app.js"], js) == "node app.js | js,mjs,cjs,json"
+    assert line(["app.py", "a"], js) == "python app.py a | py,json"
+    assert line(["--inspect", "app.js", "x y"], js) == "node --inspect app.js 'x y' | js,mjs,cjs,json"
+    assert line(["app"], js) == "node app.js | js,mjs,cjs,json"
+    assert line(["-x", "python3 -u", "app.py"], js) == "python3 -u app.py | py,json"
+    assert line(["-x", "make build", "-e", ".styl, *.hbs"], js) == "make build | styl,hbs"
+    assert line(["-x", "run {{filename}} now", "my app.py"], js) == "run 'my app.py' now | py,json"
+    assert line(["app.js", "--", "-w", "$$HOME;ls"], js) == "node app.js -w '$$HOME;ls' | js,mjs,cjs,json"
+    assert line(["-x", "true", "-e", "*"], js) == "true | "
+}
+
+test "falls back to package.json and index.js" {
+    assert line([], []) == " | js,mjs,cjs,json"
+    assert line([], [("/index.js", "x")]) == "node index.js | js,mjs,cjs,json"
+    assert line(["a"], [("/package.json", "{\"main\":\"srv.js\"}")]) == "node a srv.js | js,mjs,cjs,json"
+    assert line([], [("/package.json", "{\"scripts\":{\"start\":\"node x.js -p 1\"}}")]) == "node x.js -p 1 | js,mjs,cjs,json"
+    assert line([], [("/package.json", "{\"scripts\":{\"start\":\"nodemon-blood\"}}")]) == " | js,mjs,cjs,json"
+}
+
+test "refuses bad options" {
+    assert line(["-w"], []) == "-w needs a value"
+    assert line(["-d", "soon"], []) == "\"soon\" is not a delay; use 2.5 or 2500ms"
+}
+
+test "delays and signals" {
+    assert (parse_delay("2.5") ?? 0) == 2500 && (parse_delay("2500ms") ?? 0) == 2500 && (parse_delay("1s") ?? 0) == 1000
+    assert (parse_delay("-1") ?? 7) == 7 && (parse_delay("nan") ?? 7) == 7
+    assert (signal_number("SIGUSR2") ?? 0) == 31 && (signal_number("TERM") ?? 0) == 15 && (signal_number("9") ?? 0) == 9
+    assert (signal_number("SIGNOPE") ?? 0) == 0 && (signal_number("0") ?? 0) == 0
+}
+
+test "configuration files" {
+    let c = parse_config("{\"watch\":\"src\",\"ignore\":[\"a\",\"b\"],\"delay\":250,\"ext\":\"js,css\",\"verbose\":true,\"exec\":[\"node\",\"-r\",\"x\"],\"execMap\":{\"pl\":\"perl\"},\"env\":{\"PORT\":8080},\"restartable\":false,\"signal\":\"SIGTERM\",\"events\":{\"start\":\"x\"}}")?
+    assert c.watch == ["src"] && c.ignore == ["a", "b"] && c.delay_ms == .Some(250) && c.verbose == .Some(true)
+    assert (c.exec ?? "") == "node" && c.exec_args == ["-r", "x"] && c.exec_map[0].value == "perl"
+    assert c.env[0].value == "8080" && (c.restartable ?? "x") == "" && c.unsupported == ["events"]
+    assert parse_package("{\"nodemonConfig\":{\"delay\":5}}")?.delay_ms == .Some(5)
+    assert parse_package("{}")?.delay_ms is .None
+    for bad in ["[]", "{", "{\"watch\":5}", "{\"verbose\":\"yes\"}", "{\"delay\":-1}"] {
+        assert (try parse_config(bad)).is_err()
+    }
+}
+
+test "the command line wins over the file" {
+    let cli = Settings { ext: .Some("ts"), watch: ["a"], exec: .Some("x") }
+    let file = parse_config("{\"ext\":\"js\",\"watch\":[\"b\"],\"signal\":\"SIGINT\",\"exec\":[\"y\",\"z\"],\"env\":{\"A\":\"1\"}}")?
+    let m = merge(cli, file)
+    assert (m.ext ?? "") == "ts" && m.watch == ["a"] && (m.signal ?? "") == "SIGINT"
+    assert (m.exec ?? "") == "x" && m.exec_args.len() == 0 && m.env.len() == 1
+}

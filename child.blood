@@ -1,0 +1,198 @@
+/// The program being run: starting it, finding everything it started, and stopping all of it.
+namespace nodemon.child
+
+pub shareable extern service Procs {
+    fn group(pgid: i32, @ptr mut pids: [i32], bytes: i32) -> i32 = "proc_listpgrppids"
+    fn children(pid: i32, @ptr mut pids: [i32], bytes: i32) -> i32 = "proc_listchildpids"
+    fn info(pid: i32, flavor: i32, arg: u64, @ptr mut out: [u8], size: i32) -> i32 = "proc_pidinfo"
+}
+
+const PIDTBSDINFO: i32 = 3
+const BSDINFO_SIZE: i32 = 136
+const ZOMBIE: u32 = 5
+const MAX_PIDS: u64 = 4096
+
+/// A process and when it started, so that a reused number is never taken for it.
+@derive(Copy)
+struct Seen { pid: i32, started: u64 }
+
+pub struct Child {
+    pub pid: i32
+    /// Whether it leads a process group of its own.
+    pub grouped: bool
+    /// The write end of its standard input, or -1.
+    pub stdin: i32
+    /// Set once it ended. It stays unreaped until everything it started is gone, which keeps its
+    /// number, and so its group's, from being given to another process.
+    pub exit: Option<std.sys.Exit>
+    /// Processes below it that left its group.
+    strays: Vec<Seen>
+}
+
+/// The state before the first start and between two programs.
+pub fn Child.none() -> Child { Child { pid: 0, grouped: false, stdin: -1, exit: .None, strays: [] } }
+
+pub struct NoStart { pub why: str }
+
+fn u32_at(b: Vec<u8>, at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+/// Start time in microseconds, or `None` for a process that is gone or only waits to be reaped.
+fn started(pid: i32) -> Option<u64> needs { Procs } {
+    let b = Vec.filled<u8>(BSDINFO_SIZE.to_u64(), 0)
+    if Procs.info(pid, PIDTBSDINFO, 0, mut b, BSDINFO_SIZE) != BSDINFO_SIZE || u32_at(b, 4) == ZOMBIE { return .None }
+    .Some(u32_at(b, 120).to_u64() * 1_000_000 + u32_at(b, 128).to_u64())
+}
+
+fn signal_set(signals: Vec<i32>) -> std.sys.SigSet {
+    let s = std.sys.SigSet { words: [0; 16] }
+    for n in signals { s.words[0] = s.words[0] | (1 << (n - 1).to_u64()) }
+    s
+}
+
+/// Runs `sh -c command`. With `pipe_stdin` its input comes from the returned `stdin`, otherwise it
+/// shares ours. Signals in `reset` get their default action back.
+pub fn start(command: str, env: Vec<str>, pipe_stdin: bool, grouped: bool, reset: Vec<i32>) -> Child needs { std.sys.ProcSys, std.os.Libc } fails { NoStart } {
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    if pipe_stdin {
+        let _ = std.sys.ProcSys.pipe(mut pair) catch { _ => fail NoStart { why: "cannot create a pipe" } }
+        for fd in [pair.read, pair.write] { let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? 0 }
+        let _ = std.os.Libc.fcntl(pair.write, std.os.F_SETFL, std.os.O_NONBLOCK) ?? 0
+    }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let bad = std.sys.ProcSys.actions_init(mut actions) != 0
+    if pipe_stdin { bad = std.sys.ProcSys.actions_dup(mut actions, pair.read, 0) != 0 || bad }
+    bad = std.sys.ProcSys.attrs_init(mut attrs) != 0 || bad
+    let flags = std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+    if grouped {
+        flags = flags | std.sys.SPAWN_SETPGROUP
+        bad = std.sys.ProcSys.attrs_pgroup(mut attrs, 0) != 0 || bad
+    }
+    let defaults = signal_set(reset)
+    let open = signal_set([])
+    bad = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults) != 0 || bad
+    bad = std.sys.ProcSys.attrs_sigmask(mut attrs, mut open) != 0 || bad
+    bad = std.sys.ProcSys.attrs_flags(mut attrs, flags) != 0 || bad
+    let pid = std.sys.SpawnPid { value: 0 }
+    let argv: Vec<str> = ["sh", "-c", command.clone()]
+    let rc: i32 = if bad { -1 } else {
+        try { std.sys.ProcSys.spawn_attrs(mut pid, "/bin/sh", .Some(actions), .Some(attrs), argv, env)? } catch { std.os.Errno { code } => code }
+    }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    close(pair.read)
+    if rc != 0 || pid.value <= 0 {
+        close(pair.write)
+        fail NoStart { why: "cannot start sh (error $rc)" }
+    }
+    Child { pid: pid.value, grouped, stdin: pair.write, exit: .None, strays: [] }
+}
+
+pub fn close(fd: i32) needs { std.os.Libc } {
+    if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+
+pub fn Child.close_stdin(mut c: Child) needs { std.os.Libc } {
+    close(c.stdin)
+    c.stdin = -1
+}
+
+/// Looks whether the program itself ended.
+pub fn Child.poll(mut c: Child) needs { std.sys.ProcSys } {
+    if c.exit is .None { c.exit = std.sys.peek_child_exit(c.pid) ?? .None }
+}
+
+/// The live members of its group, without the program itself.
+fn Child.members(c: Child) -> Vec<i32> needs { Procs } {
+    let out: Vec<i32> = []
+    if !c.grouped { return out }
+    let pids = Vec.filled<i32>(MAX_PIDS, 0)
+    let n = std.num.max<i32>(Procs.group(c.pid, mut pids, (MAX_PIDS * 4).to_i32()), 0).to_u64()
+    for i in 0..std.num.min<u64>(n, MAX_PIDS) {
+        if pids[i] > 0 && pids[i] != c.pid && started(pids[i]) is .Some(_) { out.push(pids[i]) }
+    }
+    out
+}
+
+/// Remembers descendants that a signal to the group would miss.
+fn Child.find_strays(mut c: Child) needs { Procs } {
+    let todo: Vec<i32> = [c.pid]
+    let inside = c.members()
+    let pids = Vec.filled<i32>(MAX_PIDS, 0)
+    let next: u64 = 0
+    while next < todo.len() && todo.len() < MAX_PIDS {
+        let n = std.num.max<i32>(Procs.children(todo[next], mut pids, (MAX_PIDS * 4).to_i32()), 0).to_u64()
+        next += 1
+        for i in 0..std.num.min<u64>(n, MAX_PIDS) {
+            let pid = pids[i]
+            if pid <= 1 || todo.contains(pid) { continue }
+            todo.push(pid)
+            if inside.contains(pid) { continue }
+            let known = false
+            for s in c.strays { if s.pid == pid { known = true } }
+            if !known && started(pid) is .Some(at) { c.strays.push(Seen { pid, started: at }) }
+        }
+    }
+}
+
+/// Sends `sig` to the program and to everything it started.
+pub fn Child.signal(mut c: Child, sig: i32) needs { std.sys.ProcSys, Procs } {
+    c.find_strays()
+    // The program is ours and unreaped, so neither its number nor its group's can be another's.
+    let _ = std.sys.ProcSys.kill(if c.grouped { -c.pid } else { c.pid }, sig)
+    for s in c.strays {
+        if started(s.pid) == .Some(s.started) { let _ = std.sys.ProcSys.kill(s.pid, sig) }
+    }
+}
+
+/// How many processes it left behind.
+pub fn Child.left(c: Child) -> u64 needs { Procs } {
+    let n = c.members().len()
+    for s in c.strays { if started(s.pid) == .Some(s.started) { n += 1 } }
+    n
+}
+
+/// Collects the ended program; its number may be reused from here on.
+pub fn Child.reap(mut c: Child) needs { std.sys.ProcSys, std.os.Libc } {
+    c.close_stdin()
+    let status = std.sys.SpawnStatus { value: 0 }
+    while true {
+        let again = try { let _ = std.sys.ProcSys.wait(c.pid, mut status, 0)?; false } catch { std.os.Errno { code } => code == std.os.EINTR }
+        if !again { return }
+    }
+}
+
+fn wait_until_ended(mut c: Child) needs { std.sys.ProcSys, std.sys.Clock } {
+    for _ in 0..500 {
+        c.poll()
+        if c.exit is .Some(_) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+test "stops the whole group and reports the exit" {
+    provide { std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc, Procs } {
+        let c = start("sleep 60 & sleep 60 & wait", ["PATH=/bin:/usr/bin"], true, true, [31])?
+        for _ in 0..200 { if c.members().len() < 2 { std.sys.Clock.sleep(std.time.millis(10)) } }
+        assert c.members().len() == 2
+        assert c.left() == 2
+        c.signal(31)
+        wait_until_ended(mut c)
+        assert c.exit is .Some(e) && e is .Signal(_)
+        for _ in 0..200 { if c.left() > 0 { std.sys.Clock.sleep(std.time.millis(10)) } }
+        assert c.left() == 0
+        c.reap()
+    }
+}
+
+test "an exit code is seen before the program is collected" {
+    provide { std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc, Procs } {
+        let c = start("exit 3", ["PATH=/bin:/usr/bin"], false, true, [])?
+        wait_until_ended(mut c)
+        let code: i32 = match c.exit { .Some(.Code(n)) => n.to_i32(), _ => -1 }
+        c.reap()
+        assert code == 3
+    }
+}

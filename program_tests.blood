@@ -1,0 +1,114 @@
+/// Runs the built program, named by the environment variable NODEMON_BLOOD_BIN, in temporary folders.
+/// Without that variable these tests do nothing. They signal only processes they started.
+namespace nodemon
+
+struct Run { it: child.Child, out: str }
+
+fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+fn Run.start(bin: str, dir: str, args: str) -> Run needs { std.sys.ProcSys, std.os.Libc } fails { child.NoStart } {
+    let env: Vec<str> = ["PATH=/bin:/usr/bin", "HOME=$dir"]
+    Run { it: child.start("cd '$dir' && exec '$bin' $args > '$dir/out.log' 2>&1", env, true, true, [2, 15])?, out: "$dir/out.log" }
+}
+
+/// Waits up to eight seconds for `part` to be printed `n` times.
+fn Run.saw(r: Run, part: str, n: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..400 {
+        if count(std.sys.Fs.read_text(r.out) ?? "", part) >= n { return true }
+        pause(20)
+    }
+    false
+}
+
+/// Sends Ctrl-C's signal to nodemon-blood alone and answers its exit code, or -1 when it had to be killed.
+fn Run.quit(mut r: Run) -> i32 needs { std.sys.ProcSys, std.os.Libc, std.sys.Clock, child.Procs } {
+    let _ = std.sys.ProcSys.kill(r.it.pid, 2)
+    child.wait_until_ended(mut r.it)
+    let code: i32 = match r.it.exit { .Some(.Code(n)) => n.to_i32(), _ => -1 }
+    r.it.signal(9)
+    r.it.reap()
+    code
+}
+
+fn alive(pid: i32) -> bool needs { child.Procs } { pid > 0 && child.started(pid) is .Some(_) }
+
+fn pid_in(path: str) -> i32 needs { std.sys.Fs } {
+    (std.num.parse_u64((std.sys.Fs.read_text(path) ?? "0").trim()) ?? 0).to_i32()
+}
+
+test "restarts on a change, on rs, and leaves no process behind" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc, child.Procs } {
+        let bin = std.sys.Env.var("NODEMON_BLOOD_BIN") ?? ""
+        if bin.len() == 0 { return }
+        let tmp = std.r#test.TempDir.with_prefix("nodemon-blood")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$dir/a.js", "1")?
+        std.sys.write_text("$dir/run.sh", "sleep 60 &\necho $$! > pid.txt\necho ready\nwait\n")?
+        let r = Run.start(bin, dir, "-V -i skip.js -x 'sh run.sh' -e js")?
+        assert r.saw("ready\n", 1)
+        pause(300)
+        let first = pid_in("$dir/pid.txt")
+        assert alive(first)
+
+        std.sys.write_text("$dir/skip.js", "1")?
+        std.sys.write_text("$dir/b.css", "1")?
+        pause(400)
+        assert !(std.sys.Fs.read_text(r.out)?).contains("due to changes")
+        std.sys.write_text("$dir/a.js", "22")?
+        assert r.saw("ready\n", 2)
+        assert r.saw("changed: $dir/a.js", 1)
+        let second = pid_in("$dir/pid.txt")
+        assert second != first && !alive(first)
+
+        let _ = std.os.Libc.write(r.it.stdin, std.bytes.of_str("rs\n"))?
+        assert r.saw("ready\n", 3)
+        pause(100)
+        let third = pid_in("$dir/pid.txt")
+        assert !alive(second) && alive(third)
+        assert r.quit() == 130
+        assert !alive(third)
+    }
+}
+
+test "waits after a crash and passes input on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc, child.Procs } {
+        let bin = std.sys.Env.var("NODEMON_BLOOD_BIN") ?? ""
+        if bin.len() == 0 { return }
+        let tmp = std.r#test.TempDir.with_prefix("nodemon-blood")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$dir/nodemon.json", "{\"exec\":\"sh a.sh\",\"ext\":\"sh\",\"signal\":\"SIGTERM\",\"delay\":100}")?
+        std.sys.write_text("$dir/a.sh", "exit 3")?
+        let r = Run.start(bin, dir, "")?
+        assert r.saw("app crashed (exit code 3)", 1)
+        pause(300)
+        std.sys.write_text("$dir/a.sh", "read line; echo got $$line; exit 0")?
+        assert r.saw("starting `sh a.sh`", 2)
+        let _ = std.os.Libc.write(r.it.stdin, std.bytes.of_str("hello\n"))?
+        assert r.saw("got hello", 1)
+        assert r.saw("clean exit", 1)
+        assert r.quit() == 130
+    }
+}
+
+test "a program that ignores signals is killed on a second Ctrl-C" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc, child.Procs } {
+        let bin = std.sys.Env.var("NODEMON_BLOOD_BIN") ?? ""
+        if bin.len() == 0 { return }
+        let tmp = std.r#test.TempDir.with_prefix("nodemon-blood")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$dir/run.sh", "trap '' INT TERM USR2\necho $$$$ > pid.txt\necho ready\nwhile :; do sleep 1; done\n")?
+        let r = Run.start(bin, dir, "-x 'sh run.sh'")?
+        assert r.saw("ready\n", 1)
+        let pid = pid_in("$dir/pid.txt")
+        let _ = std.sys.ProcSys.kill(r.it.pid, 2)
+        pause(300)
+        assert alive(pid)
+        assert r.quit() == 130
+        assert !alive(pid)
+    }
+}
