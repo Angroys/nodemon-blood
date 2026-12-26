@@ -1,11 +1,11 @@
-# nodemon-blood
+# nodemon-blood: a nodemon alternative in Blood for restarting commands on file changes
 
-Runs a command and restarts it when files change. A small macOS tool in the
-[Blood](https://github.com/anomalyco/blood) language, based on [nodemon](https://github.com/remy/nodemon), and it reads
-the same `nodemon.json`. Blood is pre-alpha, so treat this as an experiment.
+nodemon-blood is a macOS file watcher written in [Blood](https://github.com/anomalyco/blood) and based on [nodemon](https://github.com/remy/nodemon) that runs a command and restarts it when files change. It is for macOS developers who want a native tool that reads the same `nodemon.json` settings using FSEvents and kqueue without requiring Node. Blood is pre-alpha, so treat this tool as an experiment.
 
 > **Not a full copy yet.** This first version does part of what nodemon does. The goal is an exact copy, and the missing parts
 > are listed below.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -72,6 +72,20 @@ so timings are approximate.
 
 FSEvents reports changes and one kqueue waits for them together with signals, input and the program's end, so nothing is
 polled while idle.
+
+## Questions
+
+### Can nodemon-blood replace nodemon in daily development?
+
+Only for basic macOS workflows, because it is a partial first version written in pre-alpha Blood and is not an official nodemon project. It lacks Linux and Windows support, --legacy-watch polling, events, --dump, nodeArgs, watchOptions, Node module and fork channel support, extended globs like !(a|b) and {1..3}, and watching through symlinks. If nodemon-blood itself receives SIGKILL, the child program keeps running.
+
+### How fast and lightweight is nodemon-blood compared to nodemon?
+
+In approximate benchmarks measured by this project on Apple silicon against nodemon 3.1.14 on Node 26, nodemon-blood started a command in 19 ms versus 153 ms and restarted after a file change in 52 ms versus 93 ms. Peak resident memory was 6.4 MB versus 56 MB on a small folder and 64 MB on 5,000 files, and the built binary is 0.55 MB instead of 2.5 MB of packages plus Node.
+
+### Does nodemon-blood support existing nodemon configuration files like nodemon.json?
+
+Yes, it reads settings from the command line, nodemon.json, nodemonConfig in package.json, and ~/nodemon.json. Supported fields include watch, ignore, ignoreRoot, ext, exec, execMap, script, args, env, delay, signal, stdin, restartable, runOnChangeOnly, exitCrash, verbose, quiet, and colours.
 
 ## Licence
 
